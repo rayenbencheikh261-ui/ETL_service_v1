@@ -1,0 +1,110 @@
+version: "3.8"
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: dockerfile.airflow
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: ""
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+    # Variables métier
+    DATABASE_URL: postgresql://airflow:airflow@postgres/airflow
+    INSEE_TOKEN: ${INSEE_TOKEN:-}
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./ETL_pipeline:/opt/airflow/ETL_pipeline
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+  depends_on:
+    postgres:
+      condition: service_healthy
+  networks:
+    - etl_net
+
+services:
+
+  # ─────────────────────────────────────────────
+  # PostgreSQL — base de données unique
+  # ─────────────────────────────────────────────
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER:     airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB:       airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/01_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 5
+    ports:
+      - "5432:5432"
+    networks:
+      - etl_net
+
+  # ─────────────────────────────────────────────
+  # Airflow — init
+  # ─────────────────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    command: >
+      bash -c "airflow db upgrade && (airflow users list | grep -qE '\|[[:space:]]*admin[[:space:]]*\|' || airflow users create --username admin --firstname Admin --lastname User --role Admin --email admin@example.com --password admin)"
+    restart: on-failure
+
+  # ─────────────────────────────────────────────
+  # Airflow — Webserver
+  # ─────────────────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # Airflow — Scheduler
+  # ─────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # FastAPI
+  # ─────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: dockerfile.apis
+    environment:
+      DATABASE_URL: postgresql://airflow:airflow@postgres/airflow
+    volumes:
+      - ./ETL_pipeline:/app/ETL_pipeline
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - etl_net
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+
+networks:
+  etl_net:
+    driver: bridge
